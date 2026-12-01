@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-逐字自动输入 (Auto Input) · v1.0.0
+逐字自动输入 (Auto Input) · v1.3.0
 作者：PakLua
 
 在上方文本框里写好要录入的内容，把光标点进目标输入框，
@@ -30,6 +30,7 @@ import re
 import sys
 import threading
 import time
+from collections import deque
 from ctypes import wintypes
 from pathlib import Path
 
@@ -42,7 +43,7 @@ from tkinter import filedialog, messagebox, ttk
 # 应用信息
 # --------------------------------------------------------------------------- #
 APP_NAME = "逐字自动输入"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 APP_AUTHOR = "PakLua"
 APP_TITLE = f"{APP_NAME} v{APP_VERSION}"
 
@@ -78,8 +79,13 @@ def enable_dpi_awareness() -> float:
 # Windows SendInput 封装
 # --------------------------------------------------------------------------- #
 user32 = ctypes.windll.user32
+winmm = ctypes.windll.winmm
+user32.GetForegroundWindow.restype = wintypes.HWND
+user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+user32.MapVirtualKeyW.restype = wintypes.UINT
 
 INPUT_KEYBOARD = 1
+KEYEVENTF_EXTENDEDKEY = 0x0001
 KEYEVENTF_KEYUP = 0x0002
 KEYEVENTF_UNICODE = 0x0004
 
@@ -94,6 +100,20 @@ VK_CONTROL = 0x11
 VK_A = 0x41
 VK_C = 0x43
 VK_DELETE = 0x2E
+VK_INSERT = 0x2D
+VK_END = 0x23
+VK_PRIOR = 0x21
+VK_NEXT = 0x22
+VK_LEFT = 0x25
+VK_UP = 0x26
+VK_RIGHT = 0x27
+VK_DOWN = 0x28
+
+# 这些键在真实键盘上带 0xE0 前缀，缺了扩展标志会被部分程序当成小键盘键
+EXTENDED_KEYS = frozenset({
+    VK_HOME, VK_END, VK_INSERT, VK_DELETE, VK_PRIOR, VK_NEXT,
+    VK_LEFT, VK_UP, VK_RIGHT, VK_DOWN,
+})
 
 EXIT_SENTINEL = "\x00EXIT_LIST\x00"
 
@@ -136,6 +156,11 @@ class INPUT(ctypes.Structure):
 
 
 def _kb_input(vk: int, scan: int, flags: int) -> INPUT:
+    if vk and not scan:
+        # wScan=0 的回车/Home 会被部分编辑器忽略（表现为换行丢失、文字挤在第一行）
+        scan = user32.MapVirtualKeyW(vk, 0)
+        if vk in EXTENDED_KEYS:
+            flags |= KEYEVENTF_EXTENDEDKEY
     inp = INPUT()
     inp.type = INPUT_KEYBOARD
     inp.ki.wVk = vk
@@ -195,6 +220,18 @@ def send_shift_vk(vk: int) -> None:
 
 def key_down(vk: int) -> bool:
     return bool(user32.GetAsyncKeyState(vk) & 0x8000)
+
+
+def foreground_window_info() -> tuple[int, str]:
+    """当前前台窗口的 (进程 PID, 标题)，用于输入前确认目标。"""
+    hwnd = user32.GetForegroundWindow()
+    if not hwnd:
+        return 0, ""
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    buf = ctypes.create_unicode_buffer(512)
+    user32.GetWindowTextW(hwnd, buf, 512)
+    return pid.value, buf.value
 
 
 def virtual_screen_bounds() -> tuple[int, int, int, int]:
@@ -748,6 +785,9 @@ class ToggleSwitch(tk.Frame):
         step = 0.18 if target > self._knob_x else -0.18
 
         def tick():
+            if not self.canvas.winfo_exists():
+                self._anim = None
+                return
             self._knob_x += step
             if (step > 0 and self._knob_x >= target) or (step < 0 and self._knob_x <= target):
                 self._knob_x = target
@@ -890,6 +930,9 @@ class SlimProgress(tk.Canvas):
         self._draw()
 
     def _tick(self):
+        if not self.winfo_exists():
+            self._anim = None
+            return
         diff = self._value - self._shown
         if abs(diff) < 0.004:
             self._shown = self._value
@@ -1046,8 +1089,13 @@ class Stepper(tk.Frame):
         self._entry_var.set(str(value))
 
     def sync(self):
-        if self._entry_var.get().strip() != str(self.var.get()):
-            self._entry_var.set(str(self.var.get()))
+        try:
+            value = int(self._entry_var.get().strip())
+        except ValueError:
+            value = self.var.get()
+        value = max(self._from, min(self._to, value))
+        self.var.set(value)
+        self._entry_var.set(str(value))
 
 
 # --------------------------------------------------------------------------- #
@@ -1055,6 +1103,11 @@ class Stepper(tk.Frame):
 # --------------------------------------------------------------------------- #
 class AutoTypeApp:
     NEWLINE_OPTIONS = ("跳过换行", "转为空格", "发送回车")
+    NEWLINE_HINTS = {
+        "跳过换行": "所有文字连成一行输入，适合单行输入框",
+        "转为空格": "换行变成空格，适合回车即发送消息的聊天框",
+        "发送回车": "每行末尾敲一次回车，适合普通多行输入框",
+    }
     SPEED_PRESETS = (("慢", 120), ("标准", 60), ("快", 25), ("极速", 5))
     DEMO_TEXT = (
         "1. 第一点：要录入的内容可以直接整段粘贴到这里。\n"
@@ -1077,6 +1130,8 @@ class AutoTypeApp:
         self._save_job = None
         self._zoom_job = None
         self._zooming = False
+        self._log_history = deque(maxlen=1000)
+        self._last_progress = (0, 0)
 
         cfg = self._load_settings()
         self.log_expanded = bool(cfg.get("log_expanded", False))
@@ -1084,9 +1139,12 @@ class AutoTypeApp:
         self._pre_mini_geometry = None
         self._base_size = (600, 480)
         self._ui_root = None
-        self.countdown_var = tk.IntVar(value=int(cfg.get("countdown", 2)))
-        self.delay_var = tk.IntVar(value=int(cfg.get("delay", 10)))
-        self.newline_var = tk.StringVar(value=cfg.get("newline", "发送回车"))
+        self.countdown_var = tk.IntVar(value=self._cfg_int(cfg, "countdown", 2, 0, 30))
+        self.delay_var = tk.IntVar(value=self._cfg_int(cfg, "delay", 10, 0, 200))
+        newline = cfg.get("newline", "发送回车")
+        if newline not in self.NEWLINE_OPTIONS:
+            newline = "发送回车"
+        self.newline_var = tk.StringVar(value=newline)
         self.jitter_var = tk.BooleanVar(value=bool(cfg.get("jitter", True)))
         self.topmost_var = tk.BooleanVar(value=bool(cfg.get("topmost", True)))
         self.clean_md_var = tk.BooleanVar(value=bool(cfg.get("clean_md", True)))
@@ -1099,6 +1157,7 @@ class AutoTypeApp:
         self.eta_var = tk.StringVar(value="等待开始")
 
         self._build_ui(cfg)
+        self.countdown_var.trace_add("write", lambda *_: self._save_settings())
         self._sync_speed_preset()
         self._update_stats()
         self._apply_topmost()
@@ -1116,6 +1175,13 @@ class AutoTypeApp:
             return data if isinstance(data, dict) else {}
         except Exception:
             return {}
+
+    @staticmethod
+    def _cfg_int(cfg: dict, key: str, default: int, lo: int, hi: int) -> int:
+        try:
+            return max(lo, min(hi, int(cfg.get(key, default))))
+        except (TypeError, ValueError):
+            return default
 
     def _save_settings(self, *_):
         if self._save_job:
@@ -1141,8 +1207,11 @@ class AutoTypeApp:
         }
         try:
             CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-            with open(CONFIG_PATH, "w", encoding="utf-8") as fh:
+            # 先写临时文件再原子替换：写一半崩溃也不会损坏已有设置
+            tmp = CONFIG_PATH.with_name(CONFIG_PATH.name + ".tmp")
+            with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump(data, fh, ensure_ascii=False, indent=2)
+            os.replace(tmp, CONFIG_PATH)
         except Exception:
             pass
 
@@ -1370,8 +1439,13 @@ class AutoTypeApp:
                                      height=30, font_spec=font(8), pad_x=11)
         self.newline_seg.pack(side="left", padx=(10, 0))
 
+        self.newline_hint = tk.Label(body, text="", bg=C.CARD, fg=C.MUTED,
+                                     font=font(8), anchor="w", justify="left")
+        self.newline_hint.grid(row=2, column=0, sticky="ew", pady=(4, 0))
+        self._sync_newline_hint()
+
         row3 = tk.Frame(body, bg=C.CARD)
-        row3.grid(row=2, column=0, sticky="ew", pady=(8, 0))
+        row3.grid(row=3, column=0, sticky="ew", pady=(8, 0))
         self.jitter_switch = ToggleSwitch(row3, "模拟真人速度抖动", self.jitter_var,
                                           desc="在设定速度上做 ±30% 随机浮动，更像真人打字",
                                           command=self._save_settings)
@@ -1384,10 +1458,10 @@ class AutoTypeApp:
         self.code_switch.pack(side="left", padx=(24, 0))
 
         divider = tk.Frame(body, bg=C.BORDER, height=1)
-        divider.grid(row=3, column=0, sticky="ew", pady=(8, 0))
+        divider.grid(row=4, column=0, sticky="ew", pady=(8, 0))
 
         row4 = tk.Frame(body, bg=C.CARD)
-        row4.grid(row=4, column=0, sticky="ew", pady=(8, 0))
+        row4.grid(row=5, column=0, sticky="ew", pady=(8, 0))
         self._cleanup_row = row4
         self._cleanup_label = tk.Label(row4, text="文本整理", bg=C.CARD, fg=C.TEXT,
                                        font=font(9, "bold"))
@@ -1519,6 +1593,13 @@ class AutoTypeApp:
         self._text_menu.add_command(label="清空", command=self.clear_text)
         self.text_input.bind("<Button-3>", self._popup_text_menu)
 
+        self._log_menu = tk.Menu(self.root, tearoff=0, font=font(8))
+        self._log_menu.add_command(label="复制", command=self._copy_log_selection)
+        self._log_menu.add_command(label="全选并复制", command=self._copy_all_log)
+        self._log_menu.add_separator()
+        self._log_menu.add_command(label="清空日志", command=self._clear_console)
+        self.console.bind("<Button-3>", self._popup_log_menu)
+
     # 直接用剪贴板读写，避免依赖 Tk 的 <<Copy>>/<<Paste>> 虚拟事件
     def copy_text(self):
         try:
@@ -1550,6 +1631,7 @@ class AutoTypeApp:
             return
         if not data:
             return
+        data = data.replace("\r\n", "\n").replace("\r", "\n")
         try:
             self.text_input.delete("sel.first", "sel.last")
         except tk.TclError:
@@ -1558,13 +1640,6 @@ class AutoTypeApp:
         self.text_input.focus_set()
         self._update_stats()
         self.log(f"已粘贴 {len(data)} 个字符。")
-
-        self._log_menu = tk.Menu(self.root, tearoff=0, font=font(8))
-        self._log_menu.add_command(label="复制", command=self._copy_log_selection)
-        self._log_menu.add_command(label="全选并复制", command=self._copy_all_log)
-        self._log_menu.add_separator()
-        self._log_menu.add_command(label="清空日志", command=self._clear_console)
-        self.console.bind("<Button-3>", self._popup_log_menu)
 
     def _popup_text_menu(self, event):
         self.text_input.focus_set()
@@ -1611,6 +1686,8 @@ class AutoTypeApp:
         if self._zooming:
             return
         self._schedule_zoom()
+        if self.root.state() != "iconic":
+            self._save_settings()
 
     def _schedule_zoom(self):
         if self._zoom_job:
@@ -1636,10 +1713,6 @@ class AutoTypeApp:
         """按新的缩放比例重建界面：字体、间距、按钮、图标一起等比变化。"""
         global ZOOM
         text = self.text_input.get("1.0", "end-1c")
-        try:
-            log_text = self.console.get("1.0", "end-1c")
-        except Exception:
-            log_text = ""
 
         self._zooming = True
         try:
@@ -1650,14 +1723,29 @@ class AutoTypeApp:
                                self._ui_root.winfo_reqheight())
             if text:
                 self.text_input.insert("1.0", text)
-            if log_text.strip():
-                self.console.configure(state="normal")
-                self.console.insert("1.0", log_text)
-                self.console.configure(state="disabled")
-                self.console.see("end")
+            self._render_log_history()
         finally:
             self._zooming = False
+        self._restore_after_rebuild()
         self._update_stats()
+
+    def _restore_after_rebuild(self):
+        """界面重建后恢复运行状态：按钮可用性、进度条，避免缩放时状态错乱。"""
+        self._set_running(self._running)
+        self._sync_speed_preset()
+        if self._running:
+            done, total = self._last_progress
+            if total:
+                self.progress.set(done / total, animate=False)
+
+    def _render_log_history(self):
+        self.console.configure(state="normal")
+        self.console.delete("1.0", "end")
+        for stamp, level, text in self._log_history:
+            self.console.insert("end", f"[{stamp}] ", "time")
+            self.console.insert("end", text + "\n", level)
+        self.console.configure(state="disabled")
+        self.console.see("end")
 
     # -- 迷你模式：只留进度和按钮，窗口缩到最小 -------------------------- #
     def toggle_mini(self, preset=None):
@@ -1684,6 +1772,7 @@ class AutoTypeApp:
                 self._pre_mini_geometry = None
         finally:
             self._zooming = False
+        self._restore_after_rebuild()
         self._update_stats()
         self._save_settings()
 
@@ -1729,8 +1818,14 @@ class AutoTypeApp:
         return "break"
 
     def _on_option_changed(self, *_):
+        self._sync_newline_hint()
         self._update_stats()
         self._save_settings()
+
+    def _sync_newline_hint(self):
+        if hasattr(self, "newline_hint"):
+            self.newline_hint.configure(
+                text=self.NEWLINE_HINTS.get(self.newline_var.get(), ""))
 
     def _on_code_mode_changed(self, *_):
         if self.code_var.get():
@@ -1815,17 +1910,33 @@ class AutoTypeApp:
             title="导入文本", filetypes=[("文本文件", "*.txt"), ("所有文件", "*.*")])
         if not path:
             return
+        try:
+            raw = Path(path).read_bytes()
+        except OSError as exc:
+            self.log(f"导入失败：{exc}", "err")
+            return
         data = None
-        for encoding in ("utf-8-sig", "utf-8", "gbk"):
+        if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
             try:
-                with open(path, "r", encoding=encoding) as fh:
-                    data = fh.read()
-                break
+                data = raw.decode("utf-16")
             except UnicodeDecodeError:
-                continue
+                pass
+        elif raw.startswith(b"\xef\xbb\xbf"):
+            try:
+                data = raw.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                pass
+        if data is None:
+            for encoding in ("utf-8", "gbk"):
+                try:
+                    data = raw.decode(encoding)
+                    break
+                except UnicodeDecodeError:
+                    continue
         if data is None:
             self.log("导入失败：无法识别文件编码。", "err")
             return
+        data = data.replace("\r\n", "\n").replace("\r", "\n")
         self.text_input.delete("1.0", "end")
         self.text_input.insert("1.0", data)
         self.log(f"已导入 {Path(path).name}（{len(data)} 字）。", "ok")
@@ -1864,7 +1975,7 @@ class AutoTypeApp:
         if not content.strip():
             self.log("文本框是空的，无需整理。", "warn")
             return
-        cleaned = self._prepare(content)
+        cleaned = self._prepare(content).replace(EXIT_SENTINEL, "")
         self.text_input.delete("1.0", "end")
         self.text_input.insert("1.0", cleaned)
         self.log(f"已按当前选项整理文本（{len(content)} → {len(cleaned)} 字符）。", "ok")
@@ -1875,7 +1986,14 @@ class AutoTypeApp:
             f"使用说明 · {APP_TITLE}",
             "1. 把要填的内容粘贴到文本框（可以带 Markdown 格式）。\n"
             "2. 用鼠标点一下目标网页的输入框，让光标停在里面。\n"
-            "3. 回到本窗口点「开始输入」或直接按 F9，倒计时结束后就会逐字输入。\n\n"
+            "3. 回到本窗口点「开始输入」或直接按 F9，倒计时结束后就会逐字输入。\n"
+            "   开始前日志会显示目标窗口标题，请确认光标没点错地方。\n\n"
+            "换行处理（内容有多行时务必看一眼）：\n"
+            "· 发送回车：每行末尾敲一次回车，适合大多数多行输入框；\n"
+            "· 转为空格：换行变空格，适合回车会直接发送消息的聊天框；\n"
+            "· 跳过换行：所有文字连成一行，适合单行输入框。\n"
+            "文字都挤在第一行？先检查换行处理是不是选成了「跳过换行」；\n"
+            "目标编辑器有补全弹窗拦截回车时（如学习通编程题），请打开代码模式。\n\n"
             "代码模式（输入代码 / 编程题时打开）：\n"
             "· 编辑器回车后往往自动缩进，直接照打缩进会越叠越深；\n"
             "  代码模式每行先用 Shift+Home 选中自动缩进，随后输入的字符会替换选区，\n"
@@ -1918,8 +2036,12 @@ class AutoTypeApp:
     def _flash_text_area(self):
         wrap = self.text_wrap
         wrap.configure(highlightbackground=C.DANGER, highlightcolor=C.DANGER)
-        self.root.after(900, lambda: wrap.configure(
-            highlightbackground=C.BORDER, highlightcolor=C.PRIMARY))
+
+        def restore():
+            if wrap.winfo_exists():
+                wrap.configure(highlightbackground=C.BORDER, highlightcolor=C.PRIMARY)
+
+        self.root.after(900, restore)
 
     def start(self, preset_text=None):
         if self.worker and self.worker.is_alive():
@@ -1937,23 +2059,25 @@ class AutoTypeApp:
         if self.worker and self.worker.is_alive():
             self.stop_event.set()
             self.log("中断当前输入，将从头重新开始……", "warn")
+            # Tk 控件只能在主线程读：参数先取好，后台线程只负责等待旧线程退出
+            params = self._read_params(preset_text)
+            if not params:
+                return
+            content, countdown, delay_ms = params
+            content = self._prepare(content)
+            args = (content, countdown, delay_ms, self.newline_var.get(),
+                    bool(self.jitter_var.get()), bool(self.code_var.get()))
             threading.Thread(target=self._restart_after_stop, daemon=True,
-                             args=(preset_text,)).start()
+                             args=args).start()
             return
         self.start(preset_text)
 
-    def _restart_after_stop(self, preset_text):
+    def _restart_after_stop(self, content, countdown, delay_ms, newline_mode,
+                            jitter, code_mode):
         if self.worker:
             self.worker.join(timeout=5)
         time.sleep(0.3)
-        params = self._read_params(preset_text)
-        if not params:
-            return
-        content, countdown, delay_ms = params
-        content = self._prepare(content)
-        self._launch(content, countdown, delay_ms,
-                     self.newline_var.get(), bool(self.jitter_var.get()),
-                     bool(self.code_var.get()))
+        self._launch(content, countdown, delay_ms, newline_mode, jitter, code_mode)
 
     def stop(self):
         self.stop_event.set()
@@ -1982,6 +2106,8 @@ class AutoTypeApp:
         base = delay_ms / 1000.0
         started = time.time()
         done = 0
+        # Windows 默认定时器精度约 15.6ms，会把「极速」档拖慢成 ~15ms/字
+        winmm.timeBeginPeriod(1)
         try:
             self.log(f"准备就绪，共 {total} 个字符。请确认光标已在目标输入框内。")
             for i in range(countdown, 0, -1):
@@ -1997,6 +2123,12 @@ class AutoTypeApp:
                 self._finish(started, total, done, stopped=True)
                 return
             self.ui_queue.put(("countdown", 0, max(1, countdown)))
+            fg_pid, fg_title = foreground_window_info()
+            if fg_pid == os.getpid():
+                self.log("光标还在本工具窗口里，已取消。请先用鼠标点进目标输入框，再按 F9 开始。", "err")
+                self._finish(started, total, done, stopped=True)
+                return
+            self.log(f"目标窗口：{fg_title or '（无标题）'}")
             if code_mode:
                 self.log("代码模式：每行先按 Esc 收起补全弹窗、Shift+Home 选中自动缩进再替换输入。", "info")
                 # 开打前自动清空目标编辑器：上一轮的残留、忘清空、编辑器幽灵
@@ -2079,6 +2211,7 @@ class AutoTypeApp:
             self.log(f"发生错误：{exc}", "err")
             self._finish(started, total, done, stopped=True)
         finally:
+            winmm.timeEndPeriod(1)
             self.ui_queue.put(("state", False))
 
     def _finish(self, started, total, done, *, stopped):
@@ -2093,9 +2226,12 @@ class AutoTypeApp:
 
     def _append_log(self, text: str, level: str = "info"):
         stamp = time.strftime("%H:%M:%S")
+        self._log_history.append((stamp, level, text))
         self.console.configure(state="normal")
         self.console.insert("end", f"[{stamp}] ", "time")
         self.console.insert("end", text + "\n", level)
+        if int(self.console.index("end-1c").split(".")[0]) > 1200:
+            self.console.delete("1.0", "200.0")
         self.console.configure(state="disabled")
         self.console.see("end")
 
@@ -2108,6 +2244,7 @@ class AutoTypeApp:
                     self._append_log(msg[2], msg[1])
                 elif kind == "progress":
                     _, done, total = msg
+                    self._last_progress = (done, total)
                     frac = (done / total) if total else 0.0
                     self.progress.set(frac)
                     self.percent_var.set(f"{frac * 100:.0f}%")
@@ -2189,6 +2326,7 @@ class AutoTypeApp:
             pass
 
     def _clear_console(self):
+        self._log_history.clear()
         self.console.configure(state="normal")
         self.console.delete("1.0", "end")
         self.console.configure(state="disabled")
@@ -2312,8 +2450,50 @@ class AutoTypeApp:
         self.root.after(400, self._st_next)
 
 
+def acquire_single_instance():
+    """命名互斥体防双开：已有实例运行时返回 None（两个实例会双倍输入）。"""
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.restype = wintypes.HANDLE
+    mutex = kernel32.CreateMutexW(None, False, "Local\\PakLua_AutoInput_SingleInstance")
+    if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+        if mutex:
+            kernel32.CloseHandle(mutex)
+        return None
+    return mutex
+
+
+def activate_existing_window() -> bool:
+    """把已在运行的本工具窗口带到前台。"""
+    found = []
+    WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def callback(hwnd, _lparam):
+        if user32.IsWindowVisible(hwnd):
+            buf = ctypes.create_unicode_buffer(256)
+            user32.GetWindowTextW(hwnd, buf, 256)
+            if buf.value.startswith(APP_NAME + " v"):
+                found.append(hwnd)
+                return False
+        return True
+
+    user32.EnumWindows(WNDENUMPROC(callback), 0)
+    if not found:
+        return False
+    hwnd = found[0]
+    user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+    user32.SetForegroundWindow(hwnd)
+    return True
+
+
+_INSTANCE_MUTEX = None
+
+
 def main():
-    global SCALE
+    global SCALE, _INSTANCE_MUTEX
+    _INSTANCE_MUTEX = acquire_single_instance()
+    if _INSTANCE_MUTEX is None:
+        activate_existing_window()
+        return
     SCALE = enable_dpi_awareness()
     scale = SCALE
     root = tk.Tk()
