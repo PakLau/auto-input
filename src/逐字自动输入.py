@@ -1,19 +1,21 @@
 # -*- coding: utf-8 -*-
 """
-逐字自动输入 (Auto Input) · v1.3.0
+逐字自动输入 (Auto Input) · v1.4.0
 作者：PakLua
 
 在上方文本框里写好要录入的内容，把光标点进目标输入框，
-按 F9（或点击「开始输入」）即可逐字模拟键盘输入；F8 重新开始，ESC 紧急停止。
+按 F9 开始/暂停/继续，F10 免切窗直打剪贴板，F8 重新开始，ESC 紧急停止。
 
 主要特性：
   * 圆角卡片式界面，自定义按钮 / 开关 / 分段控件、实时进度与倒计时环
-  * 速度预设 + 精细调节，实时字数 / 预计耗时统计
-  * 代码模式：适配会自动缩进的代码编辑器（如学习通编程题），
-    每行先用 Shift+Home 选中编辑器的自动缩进再替换输入，
-    每一行都精确等于源码，不怕缩进越叠越深
-  * 设置自动记忆，文本可导入导出
-  * 高 DPI 感知，界面在高分屏上不模糊
+  * F9 三态（开始 / 暂停 / 断点续打）+ 目标窗口锁定失焦自动暂停，防打串窗口
+  * F10 直打剪贴板（免切窗、零倒计时），大幅提升多空表单录入效率
+  * 真人击键动力学 2.0：±30% 随机节奏 + 真实按键驻留时长 + 标点自然微顿
+  * 双模输入引擎：默认 Unicode 兼容 + 可选 ASCII 原生键码（兼容虚拟机/密码框/严苛网页）
+  * Windows UIPI 管理员权限隔离预检与一键提权、中文输入法开启提醒、系统级热键拦截
+  * 代码模式 2.0：可选开打前清空（保头歌等填空模板）、每行安全净行＋文末孤立括号清理
+  * 自动净化零宽字符与不换行空格（NBSP），Markdown 清理不误伤数学乘号
+  * 高 DPI 感知，界面在高分屏上不模糊，迷你模式完整保留文本与独立位置记忆
 
 核心输入逻辑基于 Windows SendInput 逐字符发送，可绕过网页的粘贴限制；
 只使用 Python 标准库，无需安装任何第三方包，且**不联网、不收集任何数据**。
@@ -43,7 +45,7 @@ from tkinter import filedialog, messagebox, ttk
 # 应用信息
 # --------------------------------------------------------------------------- #
 APP_NAME = "逐字自动输入"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.4.0"
 APP_AUTHOR = "PakLua"
 APP_TITLE = f"{APP_NAME} v{APP_VERSION}"
 
@@ -83,19 +85,32 @@ winmm = ctypes.windll.winmm
 user32.GetForegroundWindow.restype = wintypes.HWND
 user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
 user32.MapVirtualKeyW.restype = wintypes.UINT
+user32.VkKeyScanW.argtypes = [wintypes.WCHAR]
+user32.VkKeyScanW.restype = ctypes.c_short
+user32.GetKeyState.argtypes = [ctypes.c_int]
+user32.GetKeyState.restype = ctypes.c_short
+
+ULONG_PTR = ctypes.c_size_t
+EXTRA_SIGNATURE = 0x50414B4C  # "PAKL"
 
 INPUT_KEYBOARD = 1
 KEYEVENTF_EXTENDEDKEY = 0x0001
 KEYEVENTF_KEYUP = 0x0002
 KEYEVENTF_UNICODE = 0x0004
 
+MOD_NOREPEAT = 0x4000
+WM_HOTKEY = 0x0312
+WM_QUIT = 0x0012
+
 VK_ESCAPE = 0x1B
 VK_RETURN = 0x0D
 VK_BACK = 0x08
 VK_SHIFT = 0x10
+VK_CAPITAL = 0x14
 VK_HOME = 0x24
 VK_F8 = 0x77
 VK_F9 = 0x78
+VK_F10 = 0x79
 VK_CONTROL = 0x11
 VK_A = 0x41
 VK_C = 0x43
@@ -124,7 +139,7 @@ class KEYBDINPUT(ctypes.Structure):
         ("wScan", wintypes.WORD),
         ("dwFlags", wintypes.DWORD),
         ("time", wintypes.DWORD),
-        ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong)),
+        ("dwExtraInfo", ULONG_PTR),
     ]
 
 
@@ -135,7 +150,7 @@ class MOUSEINPUT(ctypes.Structure):
         ("mouseData", wintypes.DWORD),
         ("dwFlags", wintypes.DWORD),
         ("time", wintypes.DWORD),
-        ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong)),
+        ("dwExtraInfo", ULONG_PTR),
     ]
 
 
@@ -155,6 +170,11 @@ class INPUT(ctypes.Structure):
     _fields_ = [("type", wintypes.DWORD), ("_input", _INPUT)]
 
 
+def _send_inputs(*events: INPUT) -> None:
+    arr = INPUT * len(events)
+    user32.SendInput(len(events), ctypes.byref(arr(*events)), ctypes.sizeof(INPUT))
+
+
 def _kb_input(vk: int, scan: int, flags: int) -> INPUT:
     if vk and not scan:
         # wScan=0 的回车/Home 会被部分编辑器忽略（表现为换行丢失、文字挤在第一行）
@@ -167,55 +187,172 @@ def _kb_input(vk: int, scan: int, flags: int) -> INPUT:
     inp.ki.wScan = scan
     inp.ki.dwFlags = flags
     inp.ki.time = 0
-    inp.ki.dwExtraInfo = ctypes.pointer(ctypes.c_ulong(0))
+    inp.ki.dwExtraInfo = EXTRA_SIGNATURE
     return inp
 
 
-def send_unicode(ch: str) -> None:
-    """以 Unicode 方式发送一个字符（模拟真实敲键，支持中文）。"""
+def send_unicode(ch: str, dwell_s: float = 0.0) -> None:
+    """以 Unicode 方式发送一个字符（模拟真实敲键，支持中文与可选按键驻留时长）。"""
     code = ord(ch)
     if code > 0xFFFF:  # 需要 UTF-16 代理对
         code -= 0x10000
         hi = 0xD800 + (code >> 10)
         lo = 0xDC00 + (code & 0x3FF)
-        seq = (
+        _send_inputs(
             _kb_input(0, hi, KEYEVENTF_UNICODE),
             _kb_input(0, lo, KEYEVENTF_UNICODE),
             _kb_input(0, lo, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP),
             _kb_input(0, hi, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP),
         )
+        return
+    if dwell_s > 0.002:
+        _send_inputs(_kb_input(0, code, KEYEVENTF_UNICODE))
+        time.sleep(dwell_s)
+        _send_inputs(_kb_input(0, code, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP))
     else:
-        seq = (
+        _send_inputs(
             _kb_input(0, code, KEYEVENTF_UNICODE),
             _kb_input(0, code, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP),
         )
-    arr = INPUT * len(seq)
-    user32.SendInput(len(seq), ctypes.byref(arr(*seq)), ctypes.sizeof(INPUT))
+
+
+def send_char(ch: str, *, native_vk: bool = False, dwell_s: float = 0.0) -> None:
+    """发送单个字符：native_vk 开启时对可打印 ASCII 使用真实物理键码（自动补偿 CapsLock）。"""
+    code = ord(ch)
+    if native_vk and 0x20 <= code <= 0x7E:
+        res = user32.VkKeyScanW(ch)
+        if res != -1:
+            vk = res & 0xFF
+            shift_state = (res >> 8) & 0xFF
+            # 仅在无需 Ctrl/AltGr 组合时使用物理键码，避免误触快捷键
+            if (shift_state & 0x06) == 0:
+                need_shift = bool(shift_state & 0x01)
+                if ("a" <= ch <= "z") or ("A" <= ch <= "Z"):
+                    caps_on = bool(user32.GetKeyState(VK_CAPITAL) & 0x0001)
+                    if caps_on:
+                        need_shift = not need_shift
+                if dwell_s > 0.002:
+                    if need_shift:
+                        _send_inputs(_kb_input(VK_SHIFT, 0, 0), _kb_input(vk, 0, 0))
+                    else:
+                        _send_inputs(_kb_input(vk, 0, 0))
+                    time.sleep(dwell_s)
+                    if need_shift:
+                        _send_inputs(
+                            _kb_input(vk, 0, KEYEVENTF_KEYUP),
+                            _kb_input(VK_SHIFT, 0, KEYEVENTF_KEYUP),
+                        )
+                    else:
+                        _send_inputs(_kb_input(vk, 0, KEYEVENTF_KEYUP))
+                else:
+                    if need_shift:
+                        _send_inputs(
+                            _kb_input(VK_SHIFT, 0, 0),
+                            _kb_input(vk, 0, 0),
+                            _kb_input(vk, 0, KEYEVENTF_KEYUP),
+                            _kb_input(VK_SHIFT, 0, KEYEVENTF_KEYUP),
+                        )
+                    else:
+                        _send_inputs(
+                            _kb_input(vk, 0, 0),
+                            _kb_input(vk, 0, KEYEVENTF_KEYUP),
+                        )
+                return
+    send_unicode(ch, dwell_s=dwell_s)
 
 
 def send_vk(vk: int) -> None:
     """发送一个虚拟键（用于回车等）。"""
-    arr = INPUT * 2
-    user32.SendInput(
-        2,
-        ctypes.byref(arr(_kb_input(vk, 0, 0), _kb_input(vk, 0, KEYEVENTF_KEYUP))),
-        ctypes.sizeof(INPUT),
-    )
+    _send_inputs(_kb_input(vk, 0, 0), _kb_input(vk, 0, KEYEVENTF_KEYUP))
 
 
 def send_shift_vk(vk: int) -> None:
-    """发送 Shift+虚拟键（代码模式用 Shift+Home 选中编辑器的自动缩进）。"""
-    arr = INPUT * 4
-    user32.SendInput(
-        4,
-        ctypes.byref(arr(
-            _kb_input(VK_SHIFT, 0, 0),
-            _kb_input(vk, 0, 0),
-            _kb_input(vk, 0, KEYEVENTF_KEYUP),
-            _kb_input(VK_SHIFT, 0, KEYEVENTF_KEYUP),
-        )),
-        ctypes.sizeof(INPUT),
+    """发送 Shift+虚拟键（代码模式用 Shift+Home / Shift+End）。"""
+    _send_inputs(
+        _kb_input(VK_SHIFT, 0, 0),
+        _kb_input(vk, 0, 0),
+        _kb_input(vk, 0, KEYEVENTF_KEYUP),
+        _kb_input(VK_SHIFT, 0, KEYEVENTF_KEYUP),
     )
+
+
+def send_ctrl_shift_vk(vk: int) -> None:
+    """发送 Ctrl+Shift+虚拟键（用于 Ctrl+Shift+End 清理文末孤立闭合符号）。"""
+    _send_inputs(
+        _kb_input(VK_CONTROL, 0, 0),
+        _kb_input(VK_SHIFT, 0, 0),
+        _kb_input(vk, 0, 0),
+        _kb_input(vk, 0, KEYEVENTF_KEYUP),
+        _kb_input(VK_SHIFT, 0, KEYEVENTF_KEYUP),
+        _kb_input(VK_CONTROL, 0, KEYEVENTF_KEYUP),
+    )
+
+
+def is_user_admin() -> bool:
+    """当前进程是否已以管理员权限运行。"""
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def is_target_elevated_mismatch(target_pid: int) -> bool:
+    """检测目标进程是否处于管理员高权限而本工具处于普通权限（触发 Windows UIPI 静默吞键）。"""
+    if target_pid <= 0 or target_pid == os.getpid() or is_user_admin():
+        return False
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    hproc = None
+    htok = wintypes.HANDLE()
+    try:
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        TOKEN_QUERY = 0x0008
+        TOKEN_ELEVATION = 20
+        hproc = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, target_pid)
+        if not hproc:
+            return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED
+        if not advapi32.OpenProcessToken(hproc, TOKEN_QUERY, ctypes.byref(htok)):
+            return ctypes.get_last_error() == 5
+        elev = wintypes.DWORD(0)
+        ret_len = wintypes.DWORD(0)
+        ok = advapi32.GetTokenInformation(
+            htok, TOKEN_ELEVATION, ctypes.byref(elev), ctypes.sizeof(elev), ctypes.byref(ret_len)
+        )
+        return bool(ok and elev.value != 0)
+    except Exception:
+        return False
+    finally:
+        if htok and htok.value:
+            kernel32.CloseHandle(htok)
+        if hproc:
+            kernel32.CloseHandle(hproc)
+
+
+def is_ime_open(hwnd: int) -> bool:
+    """非阻塞检测目标窗口的中文输入法（IME）是否处于开启状态。"""
+    if not hwnd:
+        return False
+    try:
+        imm32 = ctypes.windll.imm32
+        imm32.ImmGetDefaultIMEWnd.argtypes = [wintypes.HWND]
+        imm32.ImmGetDefaultIMEWnd.restype = wintypes.HWND
+        ime_wnd = imm32.ImmGetDefaultIMEWnd(hwnd)
+        if not ime_wnd:
+            return False
+        WM_IME_CONTROL = 0x0283
+        IMC_GETOPENSTATUS = 0x0005
+        SMTO_ABORTIFHUNG = 0x0002
+        result = ULONG_PTR(0)
+        ok = user32.SendMessageTimeoutW(
+            ime_wnd, WM_IME_CONTROL, IMC_GETOPENSTATUS, 0,
+            SMTO_ABORTIFHUNG, 80, ctypes.byref(result),
+        )
+        return bool(ok and result.value != 0)
+    except Exception:
+        return False
 
 
 def key_down(vk: int) -> bool:
@@ -311,6 +448,17 @@ def clipboard_text() -> str:
 # --------------------------------------------------------------------------- #
 # 文本预处理（与原版行为一致）
 # --------------------------------------------------------------------------- #
+_INVISIBLE_RE = re.compile(r"[\u200b\u200c\u200d\ufeff]")
+
+
+def sanitize_invisible(text: str) -> str:
+    """净化从网页/PDF/AI 对话复制时夹带的隐形毒字符：
+    - 删除零宽空格 / 零宽连接符 / BOM（\\u200b/\\u200c/\\u200d/\\ufeff）；
+    - 将不换行空格 NBSP（\\u00a0）转为普通半角空格，防止在线填空判错或代码语法报错。
+    """
+    return _INVISIBLE_RE.sub("", text).replace("\u00a0", " ")
+
+
 def clean_markdown(text: str) -> str:
     """去除从 Markdown 内容里复制出来的格式符号（** * __ ~~ ` # > 列表符等），保留正文。"""
     text = re.sub(r"^[ \t]*```[^\n]*\n?", "", text, flags=re.M)
@@ -320,7 +468,8 @@ def clean_markdown(text: str) -> str:
     text = re.sub(r"\*\*([^*]+)\*\*", r"\1", text)
     text = re.sub(r"__([^_]+)__", r"\1", text)
 
-    text = re.sub(r"\*([^*\n]+)\*", r"\1", text)
+    # 严格按 CommonMark 边界匹配斜体，避免误删数学乘号 (2 * x + 3 * z) 或指针 (*p + *q)
+    text = re.sub(r"(?<!\*)\*(?!\s)([^*\n]+?)(?<!\s)\*(?!\*)", r"\1", text)
     text = re.sub(r"(?<![A-Za-z0-9])_([^_\n]+)_(?![A-Za-z0-9])", r"\1", text)
 
     text = re.sub(r"~~([^~]+)~~", r"\1", text)
@@ -329,6 +478,7 @@ def clean_markdown(text: str) -> str:
 
     text = re.sub(r"(?m)^[ \t]{0,3}#{1,6}[ \t]*", "", text)
     text = re.sub(r"(?m)^[ \t]{0,3}>[ \t]?", "", text)
+    text = re.sub(r"(?m)^([ \t]*)[-*+][ \t]+\[[ xX]\][ \t]+", r"\1", text)
     text = re.sub(r"(?m)^[ \t]*[-*+][ \t]+", "", text)
 
     text = re.sub(r"(?m)^[ \t]*([-*_])\1{2,}[ \t]*$", "", text)
@@ -396,12 +546,15 @@ def effective_length(content: str, newline_mode: str) -> int:
 
 
 def preprocess_text(content: str, *, markdown: bool, blank_lines: bool, list_fix: bool) -> str:
+    content = sanitize_invisible(content)
     if markdown:
         content = clean_markdown(content)
     if blank_lines:
         content = strip_blank_lines(content)
     if list_fix:
         content = fix_list_numbering(content)
+    # 普通模式下将 Tab 转为 4 空格，避免网页表单中 Tab 跳转焦点到「提交」按钮
+    content = content.replace("\t", "    ")
     return content
 
 
@@ -416,11 +569,13 @@ _CODE_FENCE_RE = re.compile(r"^[ \t]*```")
 
 def preprocess_code(text: str) -> str:
     """代码模式预处理，只做对代码无损的清理：
+    - 净化零宽字符与 NBSP；
     - 去掉从 AI 对话 / Markdown 里复制代码时带进来的 ``` 围栏行；
     - 行首制表符展开为 4 个空格（缩进统一，列位由打字阶段精确控制）；
     - 去掉行尾空白。
-    空行与行首空格全部保留——缩进在输入阶段由 Shift+Home 选中替换来保证。
+    空行与行首空格全部保留——缩进在输入阶段由安全净行序列来保证。
     """
+    text = sanitize_invisible(text)
     out = []
     for raw in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
         if _CODE_FENCE_RE.match(raw):
@@ -721,6 +876,10 @@ class RoundButton(tk.Canvas):
         self._text = text
         self._redraw()
 
+    def set_glyph(self, glyph: str):
+        self._glyph = glyph
+        self._redraw()
+
     def set_variant(self, variant: str):
         self._variant = self.VARIANTS.get(variant, self.VARIANTS["secondary"])
         self._redraw()
@@ -957,7 +1116,7 @@ class SlimProgress(tk.Canvas):
 
 
 class CountRing(tk.Canvas):
-    """倒计时圆环。"""
+    """倒计时 / 状态圆环。"""
 
     def __init__(self, master, size=44, bg=C.CARD):
         super().__init__(master, width=px(size), height=px(size), bg=bg,
@@ -965,10 +1124,16 @@ class CountRing(tk.Canvas):
         self._size = px(size)
         self._value = 0
         self._total = 1
+        self._paused = False
         self._draw()
 
     def set(self, value: int, total: int):
+        self._paused = False
         self._value, self._total = value, max(1, total)
+        self._draw()
+
+    def set_paused(self, paused: bool):
+        self._paused = bool(paused)
         self._draw()
 
     def _draw(self):
@@ -976,7 +1141,11 @@ class CountRing(tk.Canvas):
         s = self._size
         pad = px(3)
         self.create_oval(pad, pad, s - pad, s - pad, outline=C.TRACK, width=px(4))
-        if self._value > 0:
+        if self._paused:
+            self.create_oval(pad, pad, s - pad, s - pad, outline=C.WARN, width=px(4))
+            self.create_text(s / 2, s / 2 + 1, text="⏸", fill=C.WARN,
+                             font=font(11, "bold"))
+        elif self._value > 0:
             extent = 360.0 * (self._value / self._total)
             self.create_arc(pad, pad, s - pad, s - pad, start=90, extent=-extent,
                             style="arc", outline=C.PRIMARY, width=px(4))
@@ -1121,10 +1290,14 @@ class AutoTypeApp:
         self.root = root
         self.scale = scale
         self.stop_event = threading.Event()
+        self._paused_event = threading.Event()
         self.worker = None
         self.ui_queue = queue.Queue()
         self.prev_f8 = False
         self.prev_f9 = False
+        self.prev_f10 = False
+        self._registered_hotkeys: set[int] = set()
+        self._hotkey_tid = None
         self._running = False
         self._started_at = 0.0
         self._save_job = None
@@ -1132,11 +1305,18 @@ class AutoTypeApp:
         self._zooming = False
         self._log_history = deque(maxlen=1000)
         self._last_progress = (0, 0)
+        self._last_target_info = (0, "", False)  # (pid, title, elevated_mismatch)
+        self._pre_log_height = None
+        self._is_selftest = "--selftest" in sys.argv
 
         cfg = self._load_settings()
         self.log_expanded = bool(cfg.get("log_expanded", False))
         self._mini = bool(cfg.get("mini", False))
-        self._pre_mini_geometry = None
+        geo = cfg.get("geometry")
+        self._normal_geometry = geo if (isinstance(geo, list) and len(geo) == 4) else None
+        mpos = cfg.get("mini_pos")
+        self._mini_pos = mpos if (isinstance(mpos, list) and len(mpos) == 2) else None
+        self._pre_mini_zoom = 1.0
         self._base_size = (600, 480)
         self._ui_root = None
         self.countdown_var = tk.IntVar(value=self._cfg_int(cfg, "countdown", 2, 0, 30))
@@ -1151,6 +1331,9 @@ class AutoTypeApp:
         self.fix_list_var = tk.BooleanVar(value=bool(cfg.get("fix_list", True)))
         self.rm_blank_var = tk.BooleanVar(value=bool(cfg.get("rm_blank", True)))
         self.code_var = tk.BooleanVar(value=bool(cfg.get("code_mode", False)))
+        self.focus_guard_var = tk.BooleanVar(value=bool(cfg.get("focus_guard", True)))
+        self.code_clear_var = tk.BooleanVar(value=bool(cfg.get("code_clear", True)))
+        self.native_vk_var = tk.BooleanVar(value=bool(cfg.get("native_vk", False)))
         self.speed_var = tk.StringVar(value="")
         self.status_var = tk.StringVar(value="就绪")
         self.percent_var = tk.StringVar(value="0%")
@@ -1161,8 +1344,11 @@ class AutoTypeApp:
         self._sync_speed_preset()
         self._update_stats()
         self._apply_topmost()
+        if not self._is_selftest:
+            self._start_hotkey_thread()
         self._poll_queue()
         self._poll_hotkeys()
+        self._poll_target_radar()
 
     # ------------------------------------------------------------------ #
     # 设置存取
@@ -1190,6 +1376,12 @@ class AutoTypeApp:
 
     def _write_settings(self):
         self._save_job = None
+        if not self._mini and self.root.state() != "iconic":
+            w, h = self.root.winfo_width(), self.root.winfo_height()
+            if w > 100 and h > 100:
+                self._normal_geometry = [self.root.winfo_x(), self.root.winfo_y(), w, h]
+        elif self._mini and self.root.state() != "iconic":
+            self._mini_pos = [self.root.winfo_x(), self.root.winfo_y()]
         data = {
             "countdown": self.countdown_var.get(),
             "delay": self.delay_var.get(),
@@ -1200,10 +1392,13 @@ class AutoTypeApp:
             "fix_list": bool(self.fix_list_var.get()),
             "rm_blank": bool(self.rm_blank_var.get()),
             "code_mode": bool(self.code_var.get()),
+            "focus_guard": bool(self.focus_guard_var.get()),
+            "code_clear": bool(self.code_clear_var.get()),
+            "native_vk": bool(self.native_vk_var.get()),
             "log_expanded": bool(self.log_expanded),
             "mini": bool(getattr(self, "_mini", False)),
-            "geometry": [self.root.winfo_x(), self.root.winfo_y(),
-                         self.root.winfo_width(), self.root.winfo_height()],
+            "geometry": self._normal_geometry,
+            "mini_pos": self._mini_pos,
         }
         try:
             CONFIG_DIR.mkdir(parents=True, exist_ok=True)
@@ -1251,7 +1446,20 @@ class AutoTypeApp:
             vx, vy = 0, 0
             vw, vh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
 
-        geo = self._cfg_geometry
+        if self._mini:
+            w, h = min(base_w, vw), min(base_h, vh)
+            if isinstance(self._mini_pos, list) and len(self._mini_pos) == 2:
+                x = min(max(int(self._mini_pos[0]), vx), max(vx, vx + vw - w))
+                y = min(max(int(self._mini_pos[1]), vy), max(vy, vy + vh - h))
+            else:
+                x = max(vx, vx + (vw - w) // 2)
+                y = max(vy, vy + (vh - h) // 2 - px(12))
+            self.root.geometry(f"{w}x{h}+{x}+{y}")
+            self.root.minsize(w, h)
+            self._apply_topmost()
+            return
+
+        geo = self._normal_geometry
         if isinstance(geo, list) and len(geo) == 4:
             w = min(max(int(base_w * 0.6), int(geo[2])), vw)
             h = min(max(int(base_h * 0.6), int(geo[3])), vh)
@@ -1314,9 +1522,10 @@ class AutoTypeApp:
         self._author_label.pack(side="left", padx=(6, 0), pady=(6, 0))
         self.subtitle_label = tk.Label(
             left,
-            text="点进目标输入框，按 F9 开始输入",
+            text="点进目标输入框，按 F9 开始/暂停 · F10 直打剪贴板",
             bg=C.BG, fg=C.MUTED, font=font(8))
         self.subtitle_label.pack(anchor="w", pady=(3, 0))
+        self.subtitle_label.bind("<Button-1>", self._on_subtitle_click)
 
         right = tk.Frame(head, bg=C.BG)
         right.grid(row=0, column=1, sticky="e")
@@ -1353,10 +1562,11 @@ class AutoTypeApp:
         tools = tk.Frame(bar, bg=C.CARD)
         tools.grid(row=0, column=1, sticky="e")
         self._tool_buttons = []
-        for text, cmd in (("导入", self.import_text), ("导出", self.export_text),
+        for text, cmd in (("剪贴板", lambda: self.start_from_clipboard(False)),
+                          ("导入", self.import_text), ("导出", self.export_text),
                           ("示例", self.insert_sample), ("清空", self.clear_text)):
             btn = RoundButton(tools, text, cmd, variant="quiet", height=30, radius=9,
-                              font_spec=font(8), pad_x=12, bg=C.CARD)
+                              font_spec=font(8), pad_x=10, bg=C.CARD)
             btn.pack(side="left", padx=(6, 0))
             btn._wide_width = btn.winfo_reqwidth()
             self._tool_buttons.append(btn)
@@ -1447,21 +1657,34 @@ class AutoTypeApp:
         row3 = tk.Frame(body, bg=C.CARD)
         row3.grid(row=3, column=0, sticky="ew", pady=(8, 0))
         self.jitter_switch = ToggleSwitch(row3, "模拟真人速度抖动", self.jitter_var,
-                                          desc="在设定速度上做 ±30% 随机浮动，更像真人打字",
+                                          desc="±30% 随机节奏 + 真实按键驻留 + 标点自然微顿",
                                           command=self._save_settings)
         self.jitter_switch.pack(side="left")
 
         self.code_switch = ToggleSwitch(row3, "代码模式", self.code_var,
-                                        desc="输入代码 / 编程题专用：开始时自动清空目标编辑器；"
-                                             "每行 Esc 收起补全、Shift+Home 选中自动缩进并替换",
+                                        desc="每行 Esc 收补全 + Shift+Home 对齐缩进 + 清右侧/文末残余",
                                         command=self._on_code_mode_changed)
         self.code_switch.pack(side="left", padx=(24, 0))
 
+        row3_guard = tk.Frame(body, bg=C.CARD)
+        row3_guard.grid(row=4, column=0, sticky="ew", pady=(8, 0))
+        tk.Label(row3_guard, text="输入保护", bg=C.CARD, fg=C.TEXT,
+                 font=font(9, "bold")).pack(side="left", padx=(0, 18))
+        self.focus_guard_switch = ToggleSwitch(row3_guard, "失焦暂停", self.focus_guard_var,
+                                               command=self._save_settings)
+        self.focus_guard_switch.pack(side="left")
+        self.code_clear_switch = ToggleSwitch(row3_guard, "代码前清空", self.code_clear_var,
+                                              command=self._save_settings)
+        self.code_clear_switch.pack(side="left", padx=(14, 0))
+        self.native_vk_switch = ToggleSwitch(row3_guard, "原生键码", self.native_vk_var,
+                                             command=self._on_option_changed)
+        self.native_vk_switch.pack(side="left", padx=(14, 0))
+
         divider = tk.Frame(body, bg=C.BORDER, height=1)
-        divider.grid(row=4, column=0, sticky="ew", pady=(8, 0))
+        divider.grid(row=5, column=0, sticky="ew", pady=(8, 0))
 
         row4 = tk.Frame(body, bg=C.CARD)
-        row4.grid(row=5, column=0, sticky="ew", pady=(8, 0))
+        row4.grid(row=6, column=0, sticky="ew", pady=(8, 0))
         self._cleanup_row = row4
         self._cleanup_label = tk.Label(row4, text="文本整理", bg=C.CARD, fg=C.TEXT,
                                        font=font(9, "bold"))
@@ -1488,7 +1711,7 @@ class AutoTypeApp:
         bar = tk.Frame(parent, bg=C.BG)
         bar.grid(row=2, column=0, sticky="ew", pady=(7, 0))
 
-        self.btn_start = RoundButton(bar, "开始输入", self.start, variant="primary",
+        self.btn_start = RoundButton(bar, "开始输入", self.toggle_start_pause, variant="primary",
                                      glyph="▶", height=42, radius=13,
                                      font_spec=font(11, "bold"), pad_x=20, width=150)
         self.btn_start.pack(side="left")
@@ -1504,7 +1727,7 @@ class AutoTypeApp:
         self.btn_stop.pack(side="left", padx=(8, 0))
         self.btn_stop.set_state("disabled")
 
-        self.shortcut_hint = tk.Label(bar, text="F9 开始 · F8 重来 · Esc 停止",
+        self.shortcut_hint = tk.Label(bar, text="F9 开始/暂停 · F10 剪贴板 · F8 重来 · Esc 停止",
                                       bg=C.BG, fg=C.MUTED, font=font(8))
         self.shortcut_hint.pack(side="right")
         self._actions_bar = bar
@@ -1685,8 +1908,15 @@ class AutoTypeApp:
             return
         if self._zooming:
             return
-        self._schedule_zoom()
+        if not self._mini:
+            self._schedule_zoom()
         if self.root.state() != "iconic":
+            if self._mini:
+                self._mini_pos = [self.root.winfo_x(), self.root.winfo_y()]
+            else:
+                w, h = self.root.winfo_width(), self.root.winfo_height()
+                if w > 100 and h > 100:
+                    self._normal_geometry = [self.root.winfo_x(), self.root.winfo_y(), w, h]
             self._save_settings()
 
     def _schedule_zoom(self):
@@ -1697,6 +1927,8 @@ class AutoTypeApp:
     def _sync_zoom(self):
         """窗口尺寸变了 → 按比例调整整个界面的缩放（内容不会溢出，所以不需要滚动条）。"""
         self._zoom_job = None
+        if self._mini:
+            return
         w, h = self.root.winfo_width(), self.root.winfo_height()
         if w < 80 or h < 80:
             return
@@ -1730,13 +1962,15 @@ class AutoTypeApp:
         self._update_stats()
 
     def _restore_after_rebuild(self):
-        """界面重建后恢复运行状态：按钮可用性、进度条，避免缩放时状态错乱。"""
+        """界面重建后恢复运行状态：按钮可用性、暂停态、进度条，避免缩放/切迷你时状态错乱。"""
         self._set_running(self._running)
         self._sync_speed_preset()
         if self._running:
             done, total = self._last_progress
             if total:
                 self.progress.set(done / total, animate=False)
+            if self._paused_event.is_set():
+                self.ring.set_paused(True)
 
     def _render_log_history(self):
         self.console.configure(state="normal")
@@ -1749,29 +1983,63 @@ class AutoTypeApp:
 
     # -- 迷你模式：只留进度和按钮，窗口缩到最小 -------------------------- #
     def toggle_mini(self, preset=None):
-        self._mini = (not getattr(self, "_mini", False)) if preset is None else bool(preset)
-        if self._mini:
-            self._pre_mini_geometry = self.root.geometry()
+        global ZOOM
+        text = self.text_input.get("1.0", "end-1c")
+        new_mini = (not getattr(self, "_mini", False)) if preset is None else bool(preset)
+        if new_mini == self._mini:
+            return
+        if new_mini:
+            if self.root.state() != "iconic":
+                w, h = self.root.winfo_width(), self.root.winfo_height()
+                if w > 100 and h > 100:
+                    self._normal_geometry = [self.root.winfo_x(), self.root.winfo_y(), w, h]
+            self._pre_mini_zoom = ZOOM
+            ZOOM = 1.0
+        else:
+            if self.root.state() != "iconic":
+                self._mini_pos = [self.root.winfo_x(), self.root.winfo_y()]
+            ZOOM = getattr(self, "_pre_mini_zoom", 1.0)
+        self._mini = new_mini
         self._zooming = True
         try:
             self._build_main()
             self.root.update_idletasks()
             self._base_size = (self._ui_root.winfo_reqwidth(),
                                self._ui_root.winfo_reqheight())
+            if text:
+                self.text_input.insert("1.0", text)
+            self._render_log_history()
             bw, bh = self._base_size
+            vx, vy, vw, vh = virtual_screen_bounds()
+            if vw <= 0 or vh <= 0:
+                vx, vy = 0, 0
+                vw, vh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
             if self._mini:
-                vx, vy, vw, vh = virtual_screen_bounds()
-                vw = vw or bw
-                vh = vh or bh
                 w, h = min(bw, vw), min(bh, vh)
-                x = min(max(self.root.winfo_x(), vx), max(0, vx + vw - w))
-                y = min(max(self.root.winfo_y(), vy), max(0, vy + vh - h))
+                if isinstance(self._mini_pos, list) and len(self._mini_pos) == 2:
+                    x = min(max(int(self._mini_pos[0]), vx), max(vx, vx + vw - w))
+                    y = min(max(int(self._mini_pos[1]), vy), max(vy, vy + vh - h))
+                else:
+                    x = min(max(self.root.winfo_x(), vx), max(vx, vx + vw - w))
+                    y = min(max(self.root.winfo_y(), vy), max(vy, vy + vh - h))
+                self.root.minsize(w, h)
                 self.root.geometry(f"{w}x{h}+{x}+{y}")
-            elif self._pre_mini_geometry:
-                self.root.geometry(self._pre_mini_geometry)
-                self._pre_mini_geometry = None
+            else:
+                geo = self._normal_geometry
+                if isinstance(geo, list) and len(geo) == 4:
+                    w = min(max(int(bw * 0.6), int(geo[2])), vw)
+                    h = min(max(int(bh * 0.6), int(geo[3])), vh)
+                    x = min(max(int(geo[0]), vx), max(vx, vx + vw - w))
+                    y = min(max(int(geo[1]), vy), max(vy, vy + vh - h))
+                else:
+                    w, h = bw, min(bh, vh - px(24))
+                    x = max(vx, vx + (vw - w) // 2)
+                    y = max(vy, vy + (vh - h) // 2 - px(12))
+                self.root.minsize(int(bw * 0.6), int(bh * 0.6))
+                self.root.geometry(f"{w}x{h}+{x}+{y}")
         finally:
             self._zooming = False
+        self._apply_topmost()
         self._restore_after_rebuild()
         self._update_stats()
         self._save_settings()
@@ -1843,7 +2111,12 @@ class AutoTypeApp:
         self._save_settings()
 
     def _apply_topmost(self):
-        self.root.attributes("-topmost", bool(self.topmost_var.get()))
+        topmost = bool(self.topmost_var.get())
+        self.root.attributes("-topmost", topmost)
+        try:
+            self.root.attributes("-alpha", 0.94 if (self._mini and topmost) else 1.0)
+        except Exception:
+            pass
 
     def _on_speed_preset(self, name: str):
         for label, value in self.SPEED_PRESETS:
@@ -1902,8 +2175,10 @@ class AutoTypeApp:
         else:
             self.stats_left.configure(
                 text=f"共 {len(content)} 字 · {lines} 行 · 实际输入 {total} 个字符 · 预计 {seconds:.1f} 秒")
-        self.stats_right.configure(text="模式：代码模式" if code_mode
-                                   else f"换行：{self.newline_var.get()}")
+        right_tag = "模式：代码模式" if code_mode else f"换行：{self.newline_var.get()}"
+        if getattr(self, "native_vk_var", None) and self.native_vk_var.get():
+            right_tag += " · 原生键码"
+        self.stats_right.configure(text=right_tag)
 
     def import_text(self):
         path = filedialog.askopenfilename(
@@ -1984,32 +2259,27 @@ class AutoTypeApp:
     def show_help(self):
         messagebox.showinfo(
             f"使用说明 · {APP_TITLE}",
-            "1. 把要填的内容粘贴到文本框（可以带 Markdown 格式）。\n"
-            "2. 用鼠标点一下目标网页的输入框，让光标停在里面。\n"
-            "3. 回到本窗口点「开始输入」或直接按 F9，倒计时结束后就会逐字输入。\n"
-            "   开始前日志会显示目标窗口标题，请确认光标没点错地方。\n\n"
-            "换行处理（内容有多行时务必看一眼）：\n"
-            "· 发送回车：每行末尾敲一次回车，适合大多数多行输入框；\n"
-            "· 转为空格：换行变空格，适合回车会直接发送消息的聊天框；\n"
-            "· 跳过换行：所有文字连成一行，适合单行输入框。\n"
-            "文字都挤在第一行？先检查换行处理是不是选成了「跳过换行」；\n"
-            "目标编辑器有补全弹窗拦截回车时（如学习通编程题），请打开代码模式。\n\n"
-            "代码模式（输入代码 / 编程题时打开）：\n"
-            "· 编辑器回车后往往自动缩进，直接照打缩进会越叠越深；\n"
-            "  代码模式每行先用 Shift+Home 选中自动缩进，随后输入的字符会替换选区，\n"
-            "  每一行都精确等于源码。\n"
-            "· 以字母结尾的行（break、continue 等）会触发编辑器的补全弹窗，\n"
-            "  回车被它拦成「采纳候选」就会丢换行——代码模式在行首行尾各按一次\n"
-            "  Esc 收起弹窗，回车始终落在正文里。\n"
-            "· 输入前把光标点进目标编辑器即可——代码模式开始时会自动\n"
-            "  Ctrl+A + Delete 清空目标编辑器，结束时自动补一个 Esc\n"
-            "  收起补全建议；过程中别把焦点点出编辑器。\n"
-            "· 输入法请切到英文（ENG）。\n"
-            "· 速度建议用「快（25 毫秒/字）」或更慢，回车后会自动多停 0.25 秒。\n\n"
-            "F8：中断并从头重新输入\n"
-            "Esc：紧急停止\n"
-            "Ctrl+Enter：在文本框里直接开始\n\n"
-            "提示：窗口可以置顶显示；输入速度、换行方式、文本整理选项都会被自动记住。\n\n"
+            "1. 把要填的内容粘贴到文本框（可带 Markdown），或直接复制后用 F10 免切窗开打。\n"
+            "2. 用鼠标点一下目标网页或软件的输入框，顶栏会实时显示「已瞄准：目标窗口」。\n"
+            "3. 按 F9 开始输入；输入中途按 F9 可随时暂停，再按 F9 从断点继续！\n\n"
+            "快捷键（系统级拦截，不会漏键到目标网页/软件）：\n"
+            "· F9：开始 / 暂停 / 断点继续\n"
+            "· F10：直打剪贴板（光标在目标框内时零倒计时直接开打，适合多空表单）\n"
+            "· F8：中断并从头重新输入\n"
+            "· Esc：紧急停止（清空本次进度）\n"
+            "· Ctrl+Enter：在文本框内直接开始\n\n"
+            "输入保护与兼容选项：\n"
+            "· 失焦暂停（默认开启）：输入中途若微信弹窗/误触鼠标导致焦点离开目标窗口，\n"
+            "  自动在当前字暂停（不丢进度），点回原框按 F9 无缝续打。\n"
+            "· 代码前清空：代码模式下默认开启（Ctrl+A+Delete）；遇头歌 Begin/End 等\n"
+            "  自带填空模板的编程题请关闭此开关，避免清空模板。\n"
+            "· 原生键码：对英文/数字/符号发送真实硬件虚拟键码（自动适配 CapsLock），\n"
+            "  中文自动回退 Unicode；适用于虚拟机、远程桌面、密码框或严苛防粘贴网页。\n"
+            "· 权限隔离预检：若目标软件为管理员权限，会自动拦截并提示一键提权重启。\n\n"
+            "换行处理：\n"
+            "· 发送回车：多行输入框；转为空格：回车即发送的聊天框；跳过换行：单行框。\n"
+            "· 自动净化从网页/AI 复制带来的零宽字符与不换行空格（NBSP），\n"
+            "  Markdown 清理已保护数学乘号（2 * x + 3 * z）不被误删。\n\n"
             "──────────\n"
             f"{APP_TITLE}　作者：{APP_AUTHOR}\n"
             "本软件完全离线运行，不联网、不上传任何内容，也不收集使用数据。\n"
@@ -2043,20 +2313,70 @@ class AutoTypeApp:
 
         self.root.after(900, restore)
 
-    def start(self, preset_text=None):
+    def toggle_start_pause(self):
+        """F9 / 主按钮三态：空闲→开始，运行中→暂停，暂停中→从断点继续。"""
+        if not (self.worker and self.worker.is_alive()):
+            self.start()
+            return
+        if self._paused_event.is_set():
+            self.resume()
+        else:
+            self.pause("已手动暂停")
+
+    def pause(self, reason: str = "已暂停"):
+        if not (self.worker and self.worker.is_alive()):
+            return
+        if not self._paused_event.is_set():
+            self._paused_event.set()
+            done, total = self._last_progress
+            self.log(f"{reason}（已完成 {done}/{total}）。点回目标框按 F9 继续，Esc 停止。", "warn")
+            self.ui_queue.put(("paused", True, f"{reason} · {done}/{total}"))
+
+    def resume(self):
+        if not (self.worker and self.worker.is_alive()):
+            return
+        if self._paused_event.is_set():
+            self._paused_event.clear()
+            self.log("收到继续指令，准备从断点续打……", "info")
+
+    def start(self, preset_text=None, *, countdown_override=None):
         if self.worker and self.worker.is_alive():
             return
         params = self._read_params(preset_text)
         if not params:
             return
         content, countdown, delay_ms = params
+        if countdown_override is not None:
+            countdown = max(0, int(countdown_override))
         content = self._prepare(content)
         self._launch(content, countdown, delay_ms,
                      self.newline_var.get(), bool(self.jitter_var.get()),
-                     bool(self.code_var.get()))
+                     bool(self.code_var.get()), bool(self.code_clear_var.get()),
+                     bool(self.focus_guard_var.get()), bool(self.native_vk_var.get()))
+
+    def start_from_clipboard(self, from_hotkey: bool = False):
+        """F10 / 按钮：读取系统剪贴板并直接逐字输入（焦点在外部窗口时免倒计时）。"""
+        if self.worker and self.worker.is_alive():
+            self.log("当前正在输入或暂停中，请先完成或按 Esc 停止后再直打剪贴板。", "warn")
+            return
+        clip = clipboard_text()
+        if not clip or not clip.strip():
+            self.log("剪贴板里没有可输入的文本内容。", "warn")
+            self.status_var.set("剪贴板为空")
+            return
+        clip = clip.replace("\r\n", "\n").replace("\r", "\n")
+        self.text_input.delete("1.0", "end")
+        self.text_input.insert("1.0", clip)
+        self._update_stats()
+        fg_pid, _ = foreground_window_info()
+        # 焦点已在外部目标窗口且由 F10 热键触发时，零倒计时即刻开打
+        cd_override = 0 if (from_hotkey and fg_pid != os.getpid()) else None
+        self.log(f"直打剪贴板：已读取 {len(clip)} 个字符。", "info")
+        self.start(preset_text=clip, countdown_override=cd_override)
 
     def restart(self, preset_text=None):
         if self.worker and self.worker.is_alive():
+            self._paused_event.clear()
             self.stop_event.set()
             self.log("中断当前输入，将从头重新开始……", "warn")
             # Tk 控件只能在主线程读：参数先取好，后台线程只负责等待旧线程退出
@@ -2066,42 +2386,113 @@ class AutoTypeApp:
             content, countdown, delay_ms = params
             content = self._prepare(content)
             args = (content, countdown, delay_ms, self.newline_var.get(),
-                    bool(self.jitter_var.get()), bool(self.code_var.get()))
+                    bool(self.jitter_var.get()), bool(self.code_var.get()),
+                    bool(self.code_clear_var.get()), bool(self.focus_guard_var.get()),
+                    bool(self.native_vk_var.get()))
             threading.Thread(target=self._restart_after_stop, daemon=True,
                              args=args).start()
             return
         self.start(preset_text)
 
     def _restart_after_stop(self, content, countdown, delay_ms, newline_mode,
-                            jitter, code_mode):
+                            jitter, code_mode, code_clear, focus_guard, native_vk):
         if self.worker:
             self.worker.join(timeout=5)
         time.sleep(0.3)
-        self._launch(content, countdown, delay_ms, newline_mode, jitter, code_mode)
+        self._launch(content, countdown, delay_ms, newline_mode, jitter,
+                     code_mode, code_clear, focus_guard, native_vk)
 
     def stop(self):
+        self._paused_event.clear()
         self.stop_event.set()
         self.log("收到停止指令，正在停止……", "warn")
 
     def _should_stop(self) -> bool:
         if self.stop_event.is_set() or key_down(VK_ESCAPE):
             self.stop_event.set()
+            self._paused_event.clear()
             return True
         return False
 
     def _launch(self, content, countdown, delay_ms, newline_mode, jitter,
-                code_mode=False):
+                code_mode=False, code_clear=True, focus_guard=True, native_vk=False):
         self.stop_event.clear()
+        self._paused_event.clear()
         self.ui_queue.put(("state", True))
         self.ui_queue.put(("reset",))
         self.worker = threading.Thread(
             target=self._type_worker, daemon=True,
-            args=(content, countdown, delay_ms, newline_mode, jitter, code_mode))
+            args=(content, countdown, delay_ms, newline_mode, jitter,
+                  code_mode, code_clear, focus_guard, native_vk))
         self.worker.start()
+
+    def _check_stop_or_pause(self, target_hwnd, countdown, focus_guard, done, total):
+        """检查急停、失焦自动暂停与手动暂停；返回最新有效 target_hwnd，停止返回 None。"""
+        if self._should_stop():
+            return None
+        if not self._paused_event.is_set() and focus_guard and target_hwnd:
+            cur_hwnd = user32.GetForegroundWindow()
+            if cur_hwnd != target_hwnd:
+                self._paused_event.set()
+                _, cur_title = foreground_window_info()
+                self.log(
+                    f"检测到焦点切换至「{cur_title or '其他窗口'}」，已自动暂停（已完成 {done}/{total}）。"
+                    "点回目标框按 F9 继续，Esc 停止。",
+                    "warn",
+                )
+                self.ui_queue.put(("paused", True, f"窗口失焦已暂停 · {done}/{total}"))
+
+        while self._paused_event.is_set():
+            while self._paused_event.is_set():
+                if self._should_stop():
+                    return None
+                time.sleep(0.03)
+            if self._should_stop():
+                return None
+
+            fg_pid, fg_title = foreground_window_info()
+            if fg_pid == os.getpid():
+                # 用户在工具窗口内点击了「继续输入」：给切窗倒计时，不丢进度
+                resume_cd = max(2, countdown)
+                for sec in range(resume_cd, 0, -1):
+                    self.ui_queue.put(("countdown", sec, resume_cd))
+                    for _ in range(10):
+                        if self._should_stop():
+                            return None
+                        if self._paused_event.is_set():
+                            break
+                        time.sleep(0.1)
+                    if self._paused_event.is_set():
+                        break
+                if self._paused_event.is_set():
+                    continue
+                fg_pid, fg_title = foreground_window_info()
+                if fg_pid == os.getpid():
+                    self._paused_event.set()
+                    self.log("光标仍在本工具窗口内，保持暂停；请点进目标输入框后按 F9 继续。", "warn")
+                    self.ui_queue.put(("paused", True, f"请切到目标框按 F9 · {done}/{total}"))
+                    continue
+
+            if is_target_elevated_mismatch(fg_pid):
+                self.log(
+                    f"目标窗口「{fg_title or '未知'}」以管理员权限运行，普通权限模拟按键会被系统拦截！",
+                    "err",
+                )
+                self.ui_queue.put(("uipi_blocked", fg_title or "目标软件"))
+                return None
+
+            time.sleep(0.15)
+            new_hwnd = user32.GetForegroundWindow()
+            self.ui_queue.put(("countdown", 0, max(1, countdown)))
+            self.ui_queue.put(("paused", False, "正在输入…"))
+            self.log(f"从断点继续输入 → 目标窗口：{fg_title or '（无标题）'}", "ok")
+            return new_hwnd
+
+        return target_hwnd
 
     # -- 输入线程 ------------------------------------------------------- #
     def _type_worker(self, content, countdown, delay_ms, newline_mode, jitter,
-                     code_mode=False):
+                     code_mode=False, code_clear=True, focus_guard=True, native_vk=False):
         total = effective_length(content, newline_mode)
         base = delay_ms / 1000.0
         started = time.time()
@@ -2117,36 +2508,55 @@ class AutoTypeApp:
                     return
                 self.ui_queue.put(("countdown", i, countdown))
                 self.log(f"  {i} …")
-                time.sleep(1)
+                for _ in range(10):
+                    if self._should_stop():
+                        self.log("已取消。", "warn")
+                        self._finish(started, total, done, stopped=True)
+                        return
+                    time.sleep(0.1)
+            if countdown == 0:
+                time.sleep(0.15)
             if self._should_stop():
                 self.log("已取消。", "warn")
                 self._finish(started, total, done, stopped=True)
                 return
             self.ui_queue.put(("countdown", 0, max(1, countdown)))
+            target_hwnd = user32.GetForegroundWindow()
             fg_pid, fg_title = foreground_window_info()
             if fg_pid == os.getpid():
                 self.log("光标还在本工具窗口里，已取消。请先用鼠标点进目标输入框，再按 F9 开始。", "err")
                 self._finish(started, total, done, stopped=True)
                 return
+            if is_target_elevated_mismatch(fg_pid):
+                self.log(
+                    f"目标窗口「{fg_title or '未知'}」以管理员权限运行，Windows UIPI 会拦截普通程序的模拟按键！",
+                    "err",
+                )
+                self.ui_queue.put(("uipi_blocked", fg_title or "目标软件"))
+                self._finish(started, total, done, stopped=True)
+                return
             self.log(f"目标窗口：{fg_title or '（无标题）'}")
+            if (code_mode or native_vk) and is_ime_open(target_hwnd):
+                self.log("提示：检测到目标窗口中文输入法可能处于开启状态，代码模式 / 原生键码下建议按 Shift 切英文（ENG）。", "warn")
             if code_mode:
-                self.log("代码模式：每行先按 Esc 收起补全弹窗、Shift+Home 选中自动缩进再替换输入。", "info")
-                # 开打前自动清空目标编辑器：上一轮的残留、忘清空、编辑器幽灵
-                # 补全留下的碎片都会被下一轮的整行替换"自愈"，唯独最后一行
-                # 后面没有内容来覆盖，所以源头清空最保险。
-                send_ctrl_key(VK_A)
-                time.sleep(0.1)
-                send_vk(VK_DELETE)
-                time.sleep(0.2)
-                self.log("已自动清空目标编辑器（Ctrl+A + Delete）。请勿中途点出编辑器。", "info")
-            self.log("开始输入（F8 重新开始，ESC 停止）……", "ok")
+                self.log("代码模式：每行安全净行（Esc + Shift+Home + 清除右侧残余），避免缩进叠加与括号残留。", "info")
+                if code_clear:
+                    send_ctrl_key(VK_A)
+                    time.sleep(0.1)
+                    send_vk(VK_DELETE)
+                    time.sleep(0.2)
+                    self.log("已自动清空目标编辑器（Ctrl+A + Delete）。遇自带模板题可关闭「代码前清空」。", "info")
+                else:
+                    self.log("已关闭「代码前清空」，将在当前光标位置原位输入（保留模板）。", "info")
+            self.log("开始输入（F9 暂停/继续，F8 重来，ESC 停止）……", "ok")
             self.ui_queue.put(("progress", 0, total))
-            time.sleep(0.2)
+            time.sleep(0.15)
 
             lines = content.split("\n")
             last_i = len(lines) - 1
             for li, raw_line in enumerate(lines):
-                if self._should_stop():
+                target_hwnd = self._check_stop_or_pause(target_hwnd, countdown, focus_guard, done, total)
+                if target_hwnd is None:
                     self.log(f"已紧急停止，已完成 {done}/{total}。", "warn")
                     self._finish(started, total, done, stopped=True)
                     return
@@ -2159,58 +2569,91 @@ class AutoTypeApp:
                     line = line[len(EXIT_SENTINEL):]
 
                 if code_mode:
-                    # 学习通这类编辑器打完 break/continue 等以字母结尾的行会弹
-                    # 自动补全候选框，回车会被它拦成"采纳候选"而不是换行，
-                    # 换行就丢了。先按 Esc 收起弹窗，回车才落得到正文里。
+                    # 1) 收起补全弹窗；2) Shift+Home 选中当前行自动缩进；
+                    # 3) 插入空格→Left→Shift+End→BackSpace：选区恒 >=1 字符，
+                    #    一次清空缩进、空行尾空格及上一行推下来的右侧自动配对残余，绝不吞下一行换行符。
                     send_vk(VK_ESCAPE)
                     time.sleep(CODE_ESC_PAUSE)
-                    # 编辑器回车后自动缩进，光标停在这段缩进之后；
-                    # Shift+Home 恰好选中它，随后的输入会把选区替换掉，
-                    # 于是每一行的内容都精确等于源码，不受编辑器缩进策略影响。
                     send_shift_vk(VK_HOME)
                     time.sleep(CODE_HOME_PAUSE)
+                    send_unicode(" ")
+                    send_vk(VK_LEFT)
+                    send_shift_vk(VK_END)
+                    send_vk(VK_BACK)
+                    time.sleep(0.02)
                     line = line.rstrip()
 
                 for ch in line:
-                    if self._should_stop():
+                    target_hwnd = self._check_stop_or_pause(target_hwnd, countdown, focus_guard, done, total)
+                    if target_hwnd is None:
                         self.log(f"已紧急停止，已完成 {done}/{total}。", "warn")
                         self._finish(started, total, done, stopped=True)
                         return
-                    send_unicode(ch)
-                    done += 1
-                    self.ui_queue.put(("progress", done, total))
                     sleep_s = base
                     if jitter and base > 0:
                         sleep_s += random.uniform(-base * 0.3, base * 0.3)
-                    time.sleep(max(0.0, sleep_s))
+                    dwell_s = 0.0
+                    if jitter and delay_ms >= 15:
+                        dwell_s = min(0.042, max(0.010, base * random.uniform(0.22, 0.42)))
+                    send_char(ch, native_vk=native_vk, dwell_s=dwell_s)
+                    done += 1
+                    self.ui_queue.put(("progress", done, total))
+                    extra_pause = 0.0
+                    if jitter and base > 0 and not code_mode:
+                        if ch in "，,、：:":
+                            extra_pause = min(0.18, base * random.uniform(0.6, 1.2))
+                        elif ch in "。！？!?;；":
+                            extra_pause = min(0.32, base * random.uniform(1.2, 2.4))
+                    rest = max(0.0, sleep_s - dwell_s + extra_pause)
+                    if rest > 0:
+                        time.sleep(rest)
 
                 if li < last_i:
+                    target_hwnd = self._check_stop_or_pause(target_hwnd, countdown, focus_guard, done, total)
+                    if target_hwnd is None:
+                        self.log(f"已紧急停止，已完成 {done}/{total}。", "warn")
+                        self._finish(started, total, done, stopped=True)
+                        return
                     if newline_mode == "转为空格":
-                        send_unicode(" ")
+                        send_char(" ", native_vk=native_vk)
                         done += 1
                     elif newline_mode == "发送回车":
                         if code_mode:
-                            # 行尾先按 Esc 收起补全弹窗，回车才不会被拦成"采纳候选"
                             send_vk(VK_ESCAPE)
                             time.sleep(CODE_ESC_PAUSE)
                         send_vk(VK_RETURN)
                         done += 1
-                        time.sleep(CODE_ENTER_PAUSE if code_mode else 0.05)
+                        if code_mode:
+                            time.sleep(CODE_ENTER_PAUSE)
+                        else:
+                            nl_pause = 0.05
+                            if jitter and base > 0:
+                                nl_pause += min(0.25, base * random.uniform(0.8, 1.6))
+                            time.sleep(nl_pause)
                 self.ui_queue.put(("progress", done, total))
                 if done and done % 20 == 0:
                     self.log(f"  已输入 {done}/{total}")
 
             if code_mode:
-                # 收尾再按一次 Esc，收起打最后一个字时可能挂着的幽灵补全，
-                # 免得之后任何一次回车把它采纳进来（末行没有下一行来自愈）
                 send_vk(VK_ESCAPE)
-                time.sleep(0.05)
+                time.sleep(0.03)
+                if code_clear:
+                    # 独占编辑器时按文档偏移选至 EOF，一次性清除 { + 回车推到底部的孤立 } 与尾部 ")) 残余
+                    send_unicode(" ")
+                    send_vk(VK_LEFT)
+                    send_ctrl_shift_vk(VK_END)
+                    time.sleep(0.03)
+                    send_vk(VK_BACK)
+                    time.sleep(0.03)
+                send_vk(VK_ESCAPE)
+                time.sleep(0.04)
             self.log("全部输入完成。", "ok")
             self._finish(started, total, done, stopped=False)
         except Exception as exc:  # noqa: BLE001
             self.log(f"发生错误：{exc}", "err")
             self._finish(started, total, done, stopped=True)
         finally:
+            self._paused_event.clear()
             winmm.timeEndPeriod(1)
             self.ui_queue.put(("state", False))
 
@@ -2262,6 +2705,29 @@ class AutoTypeApp:
                     self.status_var.set("准备中…")
                 elif kind == "state":
                     self._set_running(bool(msg[1]))
+                elif kind == "paused":
+                    _, is_paused, text = msg
+                    self.ring.set_paused(bool(is_paused))
+                    self.status_var.set(text)
+                    self._sync_start_button()
+                elif kind == "hotkey":
+                    hk_id = msg[1]
+                    if hk_id == 1:
+                        self.toggle_start_pause()
+                    elif hk_id == 2:
+                        self.restart()
+                    elif hk_id == 3:
+                        self.start_from_clipboard(from_hotkey=True)
+                elif kind == "uipi_blocked":
+                    title = msg[1]
+                    self.status_var.set("目标为管理员权限，按键被系统拦截")
+                    if not self._is_selftest:
+                        if messagebox.askyesno(
+                            "需要管理员权限",
+                            f"目标窗口「{title}」以管理员权限运行，Windows 会拦截普通程序的模拟按键。\n\n"
+                            "是否立即以管理员身份重启本工具？",
+                        ):
+                            self.restart_as_admin()
                 elif kind == "done":
                     _, done, total, elapsed, stopped = msg
                     self._show_summary(done, total, elapsed, stopped)
@@ -2292,12 +2758,31 @@ class AutoTypeApp:
             self.progress.set(1.0)
         self.ring.set(0, 1)
 
+    def _sync_start_button(self):
+        if self._running:
+            if self._paused_event.is_set():
+                self.btn_start.set_glyph("▶")
+                self.btn_start.set_text("继续" if self._mini else "继续输入")
+                self.btn_start.set_variant("primary")
+            else:
+                self.btn_start.set_glyph("⏸")
+                self.btn_start.set_text("暂停" if self._mini else "暂停输入")
+                self.btn_start.set_variant("soft")
+            self.btn_start.set_state("normal")
+        else:
+            self.btn_start.set_glyph("▶")
+            self.btn_start.set_text("开始输入")
+            self.btn_start.set_variant("primary")
+            self.btn_start.set_state("normal")
+
     def _set_running(self, running: bool):
         self._running = running
-        self.btn_start.set_state("disabled" if running else "normal")
+        self._sync_start_button()
         self.btn_stop.set_state("normal" if running else "disabled")
-        if not running and self.status_var.get() in ("准备中…",):
-            self.status_var.set("就绪")
+        if not running:
+            self.ring.set_paused(False)
+            if self.status_var.get() in ("准备中…",):
+                self.status_var.set("就绪")
 
     def _toggle_log(self):
         self.log_expanded = not self.log_expanded
@@ -2311,15 +2796,17 @@ class AutoTypeApp:
         self._save_settings()
 
     def _resize_for_log(self):
-        """展开日志时尽量把窗口加高，避免把文本区压得太扁。"""
+        """展开日志时尽量把窗口加高，收起时恢复展开前高度。"""
         try:
             w, h = self.root.winfo_width(), self.root.winfo_height()
             sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
             limit = sh - px(70)
             if self.log_expanded:
+                self._pre_log_height = h
                 target = min(limit, h + px(130))
             else:
-                target = max(px(640), h - px(130))
+                target = self._pre_log_height if self._pre_log_height else max(px(540), h - px(130))
+                self._pre_log_height = None
             if target != h:
                 self.root.geometry(f"{w}x{target}+{self.root.winfo_x()}+{self.root.winfo_y()}")
         except Exception:
@@ -2331,22 +2818,111 @@ class AutoTypeApp:
         self.console.delete("1.0", "end")
         self.console.configure(state="disabled")
 
+    def _start_hotkey_thread(self):
+        """使用 Windows RegisterHotKey 在系统层拦截 F9/F8/F10（不漏键给目标窗口），占用时自动降级轮询。"""
+        def loop():
+            kernel32 = ctypes.windll.kernel32
+            self._hotkey_tid = kernel32.GetCurrentThreadId()
+            specs = ((1, VK_F9, "F9"), (2, VK_F8, "F8"), (3, VK_F10, "F10"))
+            failed = []
+            for hk_id, vk, label in specs:
+                if user32.RegisterHotKey(None, hk_id, MOD_NOREPEAT, vk):
+                    self._registered_hotkeys.add(vk)
+                else:
+                    failed.append(label)
+            if failed:
+                self.log(f"提示：热键 {'/'.join(failed)} 已被其他软件占用，已自动切换为兼容监听模式。", "warn")
+            msg = wintypes.MSG()
+            try:
+                while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                    if msg.message == WM_HOTKEY:
+                        self.ui_queue.put(("hotkey", int(msg.wParam)))
+            finally:
+                for hk_id, vk, _ in specs:
+                    if vk in self._registered_hotkeys:
+                        user32.UnregisterHotKey(None, hk_id)
+
+        threading.Thread(target=loop, daemon=True).start()
+
     def _poll_hotkeys(self):
-        f8 = key_down(VK_F8)
-        f9 = key_down(VK_F9)
-        if f9 and not self.prev_f9:
-            if self.worker and self.worker.is_alive():
-                self.log("正在输入中，F9 已忽略；按 F8 可从头上重新输入。", "warn")
-            else:
-                self.start()
-        if f8 and not self.prev_f8:
-            self.restart()
-        self.prev_f9, self.prev_f8 = f9, f8
+        """仅对未被 RegisterHotKey 接管的按键做轮询兜底，避免重复触发。"""
+        if VK_F9 not in self._registered_hotkeys:
+            f9 = key_down(VK_F9)
+            if f9 and not self.prev_f9:
+                self.toggle_start_pause()
+            self.prev_f9 = f9
+        if VK_F8 not in self._registered_hotkeys:
+            f8 = key_down(VK_F8)
+            if f8 and not self.prev_f8:
+                self.restart()
+            self.prev_f8 = f8
+        if VK_F10 not in self._registered_hotkeys:
+            f10 = key_down(VK_F10)
+            if f10 and not self.prev_f10:
+                self.start_from_clipboard(from_hotkey=True)
+            self.prev_f10 = f10
         self.root.after(30, self._poll_hotkeys)
+
+    def _poll_target_radar(self):
+        """每 250ms 追踪最近激活的外部目标窗口，让用户跨窗口操作时心里有底。"""
+        try:
+            fg_pid, fg_title = foreground_window_info()
+            if fg_pid and fg_pid != os.getpid() and fg_title:
+                prev_pid, prev_title, prev_elev = self._last_target_info
+                if fg_pid != prev_pid:
+                    elev = is_target_elevated_mismatch(fg_pid)
+                else:
+                    elev = prev_elev
+                if (fg_pid, fg_title, elev) != self._last_target_info:
+                    self._last_target_info = (fg_pid, fg_title, elev)
+                    short = fg_title if len(fg_title) <= 24 else fg_title[:23] + "…"
+                    if elev:
+                        self.subtitle_label.configure(
+                            text=f"目标：{short} [需管理员·点此提权]",
+                            fg=C.DANGER, cursor="hand2",
+                        )
+                    else:
+                        self.subtitle_label.configure(
+                            text=f"已瞄准：{short}（F9 开始/暂停 · F10 剪贴板）",
+                            fg=C.MUTED, cursor="",
+                        )
+        except Exception:
+            pass
+        if self.root.winfo_exists():
+            self.root.after(250, self._poll_target_radar)
+
+    def _on_subtitle_click(self, _event=None):
+        _, _, elev = self._last_target_info
+        if elev:
+            self.restart_as_admin()
+
+    def restart_as_admin(self):
+        """以管理员权限重启本工具（用于应对管理员权限目标软件的 Windows UIPI 拦截）。"""
+        self._write_settings()
+        try:
+            if getattr(sys, "frozen", False):
+                exe = sys.executable
+                params = ""
+            else:
+                exe = sys.executable
+                params = f'"{os.path.abspath(__file__)}"'
+            rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params, os.getcwd(), 1)
+            if rc > 32:
+                self._on_close()
+            else:
+                self.log("管理员提权已取消或未获授权。", "warn")
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"提权重启失败：{exc}", "err")
 
     # ------------------------------------------------------------------ #
     def _on_close(self):
+        self._paused_event.clear()
         self.stop_event.set()
+        if self._hotkey_tid:
+            try:
+                user32.PostThreadMessageW(self._hotkey_tid, WM_QUIT, 0, 0)
+            except Exception:
+                pass
         self._write_settings()
         self.root.after(120, self.root.destroy)
 
@@ -2355,18 +2931,22 @@ class AutoTypeApp:
     # ------------------------------------------------------------------ #
     def run_selftest(self, target_pid: int, report_path: str):
         self._st_cases = [
-            # (输入文本, 换行方式, 在记事本里期望看到的文本)
-            ("1. 标题一\n2. 标题二\n正文段落", "发送回车",
-             "1. 标题一\r\n标题二\r\n\r\n正文段落"),
-            ("第一段\n第二段", "转为空格", "第一段 第二段"),
-            ("第一段\n第二段", "跳过换行", "第一段第二段"),
-            ("**加粗** 与 `代码` 和 ~~删除~~", "发送回车", "加粗 与 代码 和 删除"),
+            # (输入文本, 换行方式, code_mode, native_vk, 在目标编辑框里期望看到的文本)
+            ("1. 标题一\n2. 标题二\n正文段落", "发送回车", False, False,
+             "1. 标题一\n标题二\n\n正文段落"),
+            ("第一段\n第二段", "转为空格", False, False, "第一段 第二段"),
+            ("第一段\n第二段", "跳过换行", False, False, "第一段第二段"),
+            ("**加粗** *斜体* `代码` ~~删除~~\ny = 2 * x + 3 * z\nA\u00a0B\u200bC",
+             "发送回车", False, False, "加粗 斜体 代码 删除\ny = 2 * x + 3 * z\nA BC"),
+            ("```python\ndef add(a, b):\n\n    return a + b  # ok\n```",
+             "发送回车", True, False, "def add(a, b):\n\n    return a + b  # ok"),
+            ("Hello_123! 测试OK", "发送回车", False, True, "Hello_123! 测试OK"),
         ]
         self._st_index = -1
         self._st_target = target_pid
         self._st_report = report_path
         self._st_results = []
-        self.root.after(900, self._st_next)
+        self.root.after(1200, self._st_next)
 
     def _st_trace(self, message: str):
         try:
@@ -2380,6 +2960,19 @@ class AutoTypeApp:
         if hwnd:
             user32.ShowWindow(hwnd, 9)  # SW_RESTORE
             user32.SetForegroundWindow(hwnd)
+            if user32.GetForegroundWindow() != hwnd:
+                fg = user32.GetForegroundWindow()
+                fg_tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+                cur_tid = ctypes.windll.kernel32.GetCurrentThreadId()
+                attached = False
+                try:
+                    if fg_tid and fg_tid != cur_tid:
+                        attached = bool(user32.AttachThreadInput(fg_tid, cur_tid, True))
+                    user32.BringWindowToTop(hwnd)
+                    user32.SetForegroundWindow(hwnd)
+                finally:
+                    if attached:
+                        user32.AttachThreadInput(fg_tid, cur_tid, False)
         return hwnd
 
     def _st_next(self):
@@ -2393,7 +2986,7 @@ class AutoTypeApp:
             self.root.after(150, self.root.destroy)
             return
 
-        payload, mode, expected = self._st_cases[self._st_index]
+        payload, mode, code_mode, native_vk, expected = self._st_cases[self._st_index]
         self.newline_var.set(mode)
         self.countdown_var.set(1)
         self.delay_var.set(0)
@@ -2401,6 +2994,10 @@ class AutoTypeApp:
         self.clean_md_var.set(True)
         self.rm_blank_var.set(True)
         self.fix_list_var.set(True)
+        self.code_var.set(code_mode)
+        self.code_clear_var.set(True)
+        self.focus_guard_var.set(False)
+        self.native_vk_var.set(native_vk)
         self._st_expected = expected
 
         self._st_focus_target()
@@ -2436,13 +3033,15 @@ class AutoTypeApp:
         send_ctrl_key(VK_C)
         time.sleep(0.25)
         actual = clipboard_text()
-        # Tk 文本框全选复制时会带上末尾换行，这里忽略它
-        actual = actual.rstrip("\r\n")
+        # 统一换行符并忽略 Tk 文本框全选复制时带上的末尾换行
+        actual = actual.replace("\r\n", "\n").rstrip("\n")
         self._st_trace(f"clipboard={actual!r}")
-        payload, mode, expected = self._st_cases[self._st_index]
+        payload, mode, code_mode, native_vk, expected = self._st_cases[self._st_index]
         self._st_results.append({
             "payload": payload,
             "newline_mode": mode,
+            "code_mode": code_mode,
+            "native_vk": native_vk,
             "expected": expected,
             "actual": actual,
             "ok": actual == expected,
@@ -2490,10 +3089,11 @@ _INSTANCE_MUTEX = None
 
 def main():
     global SCALE, _INSTANCE_MUTEX
-    _INSTANCE_MUTEX = acquire_single_instance()
-    if _INSTANCE_MUTEX is None:
-        activate_existing_window()
-        return
+    if "--selftest" not in sys.argv:
+        _INSTANCE_MUTEX = acquire_single_instance()
+        if _INSTANCE_MUTEX is None:
+            activate_existing_window()
+            return
     SCALE = enable_dpi_awareness()
     scale = SCALE
     root = tk.Tk()
